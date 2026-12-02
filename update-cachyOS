@@ -1,0 +1,95 @@
+#!/bin/bash
+set -euo pipefail
+
+if [ "$EUID" -ne 0 ]; then
+  echo "[-] Please run this script with sudo or as root."
+  exit 1
+fi
+
+PACMAN_CONF="/etc/pacman.conf"
+CACHYOS_KEY="F3B607488DB35A47"
+FLAG_DIR="/etc/hasrunbefore"
+FLAG_FILE="$FLAG_DIR/update-cachyOS.txt"
+INSTALL_PATH="/usr/local/bin/update-cachyos"
+
+# First-run check: create flag file and offer to install as /usr/local/bin/update-cachyos
+if [ ! -f "$FLAG_FILE" ]; then
+  mkdir -p "$FLAG_DIR"
+  echo "true" > "$FLAG_FILE"
+
+  SCRIPT_SOURCE="$(readlink -f "${BASH_SOURCE[0]}")"
+  if [ "$SCRIPT_SOURCE" != "$INSTALL_PATH" ]; then
+    read -p "[?] First run detected. Install this script so you can run 'sudo update-cachyos' from anywhere? [y/N]: " install_choice
+    case "$install_choice" in
+      y|Y )
+        install -o root -g root -m 0755 "$SCRIPT_SOURCE" "$INSTALL_PATH"
+        echo "[+] Installed! From now on, run: sudo update-cachyos"
+        ;;
+      * )
+        echo "[+] Skipping installation to $INSTALL_PATH."
+        ;;
+    esac
+  fi
+fi
+
+enable_cachyos() {
+  sed -i -E 's/^#+\s*\[cachyos\]/[cachyos]/; s/^#+\s*(Include\s*=\s*\/etc\/pacman\.d\/cachyos-mirrorlist)/\1/' "$PACMAN_CONF"
+}
+
+disable_cachyos() {
+  sed -i -E 's/^\[cachyos\]/#[cachyos]/; s/^(Include\s*=\s*\/etc\/pacman\.d\/cachyos-mirrorlist)/#\1/' "$PACMAN_CONF"
+}
+
+cleanup() {
+  disable_cachyos
+}
+trap cleanup EXIT
+
+if ! pacman-key --list-keys "$CACHYOS_KEY" &>/dev/null; then
+  echo "[+] Importing and locally signing CachyOS repository key ($CACHYOS_KEY)..."
+  pacman-key --recv-keys "$CACHYOS_KEY" --keyserver keyserver.ubuntu.com
+  pacman-key --lsign-key "$CACHYOS_KEY"
+fi
+
+if ! grep -q 'cachyos' "$PACMAN_CONF"; then
+  cat << 'EOF' >> "$PACMAN_CONF"
+
+#[cachyos]
+#Include = /etc/pacman.d/cachyos-mirrorlist
+EOF
+fi
+
+echo "[+] Enabling [cachyos] temporarily to update EAC packages only..."
+enable_cachyos
+pacman -Sy
+
+EAC_PKGS=(
+  linux-cachyos-eac
+  cachyos-eac-signing-key
+  systemd-boot-cachyos-signed
+  cachyos-eac-grub-hook
+  cachyos-settings
+)
+
+# Include matching prebuilt EAC driver modules only if already installed
+for mod_pkg in linux-cachyos-eac-nvidia-open linux-cachyos-eac-nvidia-580xx linux-cachyos-eac-r8125; do
+  if pacman -Qi "$mod_pkg" &>/dev/null; then
+    EAC_PKGS+=("$mod_pkg")
+  fi
+done
+
+echo "[+] Upgrading EAC packages: ${EAC_PKGS[*]}"
+pacman -S --noconfirm "${EAC_PKGS[@]}"
+
+# Prevent sbctl from overwriting CachyOS's EAC signatures
+if command -v sbctl &>/dev/null; then
+  sbctl remove-file /boot/vmlinuz-linux-cachyos-eac 2>/dev/null || true
+  sbctl remove-file /boot/EFI/cachyos-eac/systemd-bootx64.efi 2>/dev/null || true
+  sbctl remove-file /boot/EFI/systemd/systemd-bootx64.efi 2>/dev/null || true
+fi
+
+echo "[+] Disabling [cachyos] in $PACMAN_CONF..."
+disable_cachyos
+trap - EXIT
+
+echo "[SUCCESS] EAC packages updated and [cachyos] is commented out again."
