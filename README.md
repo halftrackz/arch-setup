@@ -77,7 +77,7 @@ sudo update-cachyos
 ### Booting into CachyOS EAC (Avoiding the PCR7 Database Key Warning)
 If you chainload CachyOS EAC through GRUB, UEFI measures GRUB's `sbctl` key into TPM PCR7 alongside the CachyOS EAC CA (`[WARN] Boot was also verified by Database Key` in `sudo eac-status`). To boot straight into CachyOS EAC's signed `systemd-boot` without GRUB in the measurement chain:
 - **From cold boot / turning on your PC:** Hit `Delete` (or your motherboard's boot menu key, e.g., `F8` on ASUS) during POST and select the CachyOS `systemd-boot` entry directly from UEFI.
-- **From inside your running Linux distro:** Set UEFI `BootNext` to the CachyOS EAC entry ID from `efibootmgr -v` and reboot:
+- **From inside your running Linux distro:** In your desktop environment (for example, opening the KDE search menu and searching for **Reboot into Easy AntiCheat**), trigger the EAC reboot entry—or set UEFI `BootNext` to the CachyOS EAC entry ID from `efibootmgr -v` and reboot:
 ```bash
 sudo efibootmgr --bootnext <ID> && sudo reboot
 ```
@@ -93,7 +93,7 @@ sudo eac-status
 Another place holder, but short explanation of what the script does, if you are on systemmd, it switches you to grub, if you are on grub it asks if you want OS-Prober and EFIBOOTNEXT entries
 
 ## Notes
-- Must be run as root on a fresh Arch install with GRUB as the bootloader `arch-setup.sh` only
+- Must be run as root on a fresh Arch install with GRUB as the bootloader — `arch-setup.sh` only
 - `setup_firewall.sh` can be run independently on any existing Arch install
 - NVIDIA support targets the stock `linux` kernel via `nvidia-open`
 - If you use `linux-lts` or `linux-zen`, swap `nvidia-open` for `nvidia-open-dkms`
