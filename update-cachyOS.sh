@@ -66,6 +66,13 @@ ensure_ignore_pkg() {
   fi
 }
 
+write_version_conf() {
+  mkdir -p "$STATE_DIR"
+  cat << VEOF > "$VERSION_CONF"
+UPDATE_CACHYOS_VERSION="$SCRIPT_VERSION"
+VEOF
+}
+
 check_self_update() {
   mkdir -p "$STATE_DIR"
   local recorded_version=""
@@ -77,23 +84,22 @@ check_self_update() {
     return 0
   fi
 
-  cat << VEOF > "$VERSION_CONF"
-UPDATE_CACHYOS_VERSION="$SCRIPT_VERSION"
-VEOF
-
   local src_script
   src_script="$(readlink -f "${BASH_SOURCE[0]}")"
   if [ "$src_script" != "$INSTALL_PATH" ]; then
-    read -p "[?] Script version is ${SCRIPT_VERSION} (previous: ${recorded_version:-none}). Reinstall/update to ${INSTALL_PATH} for 'sudo update-cachyos'? [y/N]: " reinstall_choice
+    read -p "[?] Script version is ${SCRIPT_VERSION} (installed: ${recorded_version:-none}). Update ${INSTALL_PATH} for 'sudo update-cachyos'? [y/N]: " reinstall_choice
     case "$reinstall_choice" in
       y|Y )
         install -o root -g root -m 0755 "$src_script" "$INSTALL_PATH"
-        echo "[+] Installed/updated to $INSTALL_PATH. Run anytime with: sudo update-cachyos"
+        write_version_conf
+        echo "[+] Updated $INSTALL_PATH to v${SCRIPT_VERSION}."
         ;;
       * )
-        echo "[+] Skipping reinstall to $INSTALL_PATH."
+        echo "[+] Skipping update to $INSTALL_PATH (version.conf left at ${recorded_version:-none})."
         ;;
     esac
+  else
+    write_version_conf
   fi
 }
 
@@ -106,6 +112,7 @@ if [ ! -f "$FIRST_RUN_FLAG" ]; then
     case "$install_choice" in
       y|Y )
         install -o root -g root -m 0755 "$SCRIPT_SOURCE" "$INSTALL_PATH"
+        write_version_conf
         echo "[+] Installed! From now on, run: sudo update-cachyos"
         ;;
       * )
