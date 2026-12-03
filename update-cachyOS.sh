@@ -6,7 +6,7 @@ if [ "$EUID" -ne 0 ]; then
   exit 1
 fi
 
-SCRIPT_VERSION="1.1.0"
+SCRIPT_VERSION="1.2.0"
 PACMAN_CONF="/etc/pacman.conf"
 CACHYOS_KEY="F3B607488DB35A47"
 STATE_DIR="/etc/hasranbefore"
@@ -127,14 +127,24 @@ if ! grep -q 'cachyos' "$PACMAN_CONF"; then
 EOF
 fi
 
-echo "[+] Enabling [cachyos] temporarily to update EAC packages only..."
+echo "[+] Enabling [cachyos] temporarily to check for EAC updates..."
 enable_cachyos
 pacman -Sy
 
-echo "[+] Upgrading EAC packages: ${EAC_PKGS[*]}"
-pacman -S --noconfirm "${EAC_PKGS[@]}"
+mapfile -t UPGRADABLE_PKGS < <(pacman -Qu "${EAC_PKGS[@]}" 2>/dev/null | awk '{print $1}')
 
-if [ -f /boot/vmlinuz-linux-cachyos-eac ]; then
+if [ "${#UPGRADABLE_PKGS[@]}" -eq 0 ]; then
+  echo "[+] All CachyOS EAC packages are already up to date. Nothing to upgrade."
+  disable_cachyos
+  trap - EXIT
+  echo "[SUCCESS] Checked EAC updates and [cachyos] is commented out again."
+  exit 0
+fi
+
+echo "[+] Upgrading available EAC updates: ${UPGRADABLE_PKGS[*]}"
+pacman -S --noconfirm "${UPGRADABLE_PKGS[@]}"
+
+if [[ " ${UPGRADABLE_PKGS[*]} " == *" linux-cachyos-eac "* ]] && [ -f /boot/vmlinuz-linux-cachyos-eac ]; then
   mkinitcpio -k /boot/vmlinuz-linux-cachyos-eac -g /boot/initramfs-linux-cachyos-eac-fallback.img -S autodetect
 fi
 
