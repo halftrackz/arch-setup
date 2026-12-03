@@ -2,21 +2,90 @@
 set -euo pipefail
 
 if [ "$EUID" -ne 0 ]; then
-  echo "[-] Please run this script with sudo or as root."
+  echo "[-] Please run this command with sudo or as root."
   exit 1
 fi
 
+SCRIPT_VERSION="1.1.0"
 PACMAN_CONF="/etc/pacman.conf"
 CACHYOS_KEY="F3B607488DB35A47"
-FLAG_DIR="/etc/hasrunbefore"
-FLAG_FILE="$FLAG_DIR/update-cachyOS.txt"
+STATE_DIR="/etc/hasranbefore"
+FIRST_RUN_FLAG="$STATE_DIR/update-cachyOS.txt"
+VERSION_CONF="$STATE_DIR/version.conf"
 INSTALL_PATH="/usr/local/bin/update-cachyos"
 
-# First-run check: create flag file and offer to install as /usr/local/bin/update-cachyos
-if [ ! -f "$FLAG_FILE" ]; then
-  mkdir -p "$FLAG_DIR"
-  echo "true" > "$FLAG_FILE"
+EAC_PKGS=(
+  linux-cachyos-eac
+  cachyos-eac-signing-key
+  systemd-boot-cachyos-signed
+  cachyos-eac-grub-hook
+  cachyos-settings
+)
 
+for mod_pkg in linux-cachyos-eac-nvidia-open linux-cachyos-eac-nvidia-580xx linux-cachyos-eac-r8125; do
+  if pacman -Qi "$mod_pkg" &>/dev/null; then
+    EAC_PKGS+=("$mod_pkg")
+  fi
+done
+
+ensure_ignore_pkg() {
+  local ignore_list=("${EAC_PKGS[@]}" cachyos-keyring cachyos-mirrorlist)
+  local current_ignore
+  current_ignore=$(grep -E '^IgnorePkg\s*=' "$PACMAN_CONF" | head -n1 || true)
+
+  if [ -z "$current_ignore" ]; then
+    sed -i "/^\[options\]/a IgnorePkg = ${ignore_list[*]}" "$PACMAN_CONF"
+    echo "[+] Added IgnorePkg rule for CachyOS EAC packages in $PACMAN_CONF."
+    return
+  fi
+
+  local updated_line="$current_ignore"
+  for pkg in "${ignore_list[@]}"; do
+    if ! grep -qw "$pkg" <<< "$updated_line"; then
+      updated_line="${updated_line} ${pkg}"
+    fi
+  done
+
+  if [ "$updated_line" != "$current_ignore" ]; then
+    sed -i "s|^${current_ignore}|${updated_line}|" "$PACMAN_CONF"
+    echo "[+] Updated IgnorePkg rule with missing CachyOS EAC packages in $PACMAN_CONF."
+  fi
+}
+
+check_self_update() {
+  mkdir -p "$STATE_DIR"
+  local recorded_version=""
+  if [ -f "$VERSION_CONF" ]; then
+    recorded_version=$(grep -E '^UPDATE_CACHYOS_VERSION=' "$VERSION_CONF" | cut -d'=' -f2- | tr -d '"' || true)
+  fi
+
+  if [ "$recorded_version" = "$SCRIPT_VERSION" ]; then
+    return 0
+  fi
+
+  cat << VEOF > "$VERSION_CONF"
+UPDATE_CACHYOS_VERSION="$SCRIPT_VERSION"
+VEOF
+
+  local src_script
+  src_script="$(readlink -f "${BASH_SOURCE[0]}")"
+  if [ "$src_script" != "$INSTALL_PATH" ]; then
+    read -p "[?] Script version is ${SCRIPT_VERSION} (previous: ${recorded_version:-none}). Reinstall/update to ${INSTALL_PATH} for 'sudo update-cachyos'? [y/N]: " reinstall_choice
+    case "$reinstall_choice" in
+      y|Y )
+        install -o root -g root -m 0755 "$src_script" "$INSTALL_PATH"
+        echo "[+] Installed/updated to $INSTALL_PATH. Run anytime with: sudo update-cachyos"
+        ;;
+      * )
+        echo "[+] Skipping reinstall to $INSTALL_PATH."
+        ;;
+    esac
+  fi
+}
+
+if [ ! -f "$FIRST_RUN_FLAG" ]; then
+  mkdir -p "$STATE_DIR"
+  echo "true" > "$FIRST_RUN_FLAG"
   SCRIPT_SOURCE="$(readlink -f "${BASH_SOURCE[0]}")"
   if [ "$SCRIPT_SOURCE" != "$INSTALL_PATH" ]; then
     read -p "[?] First run detected. Install this script so you can run 'sudo update-cachyos' from anywhere? [y/N]: " install_choice
@@ -32,6 +101,9 @@ if [ ! -f "$FLAG_FILE" ]; then
   fi
 fi
 
+check_self_update
+ensure_ignore_pkg
+
 enable_cachyos() {
   sed -i -E 's/^#+\s*\[cachyos\]/[cachyos]/; s/^#+\s*(Include\s*=\s*\/etc\/pacman\.d\/cachyos-mirrorlist)/\1/' "$PACMAN_CONF"
 }
@@ -40,13 +112,9 @@ disable_cachyos() {
   sed -i -E 's/^\[cachyos\]/#[cachyos]/; s/^(Include\s*=\s*\/etc\/pacman\.d\/cachyos-mirrorlist)/#\1/' "$PACMAN_CONF"
 }
 
-cleanup() {
-  disable_cachyos
-}
-trap cleanup EXIT
+trap disable_cachyos EXIT
 
 if ! pacman-key --list-keys "$CACHYOS_KEY" &>/dev/null; then
-  echo "[+] Importing and locally signing CachyOS repository key ($CACHYOS_KEY)..."
   pacman-key --recv-keys "$CACHYOS_KEY" --keyserver keyserver.ubuntu.com
   pacman-key --lsign-key "$CACHYOS_KEY"
 fi
@@ -63,25 +131,13 @@ echo "[+] Enabling [cachyos] temporarily to update EAC packages only..."
 enable_cachyos
 pacman -Sy
 
-EAC_PKGS=(
-  linux-cachyos-eac
-  cachyos-eac-signing-key
-  systemd-boot-cachyos-signed
-  cachyos-eac-grub-hook
-  cachyos-settings
-)
-
-# Include matching prebuilt EAC driver modules only if already installed
-for mod_pkg in linux-cachyos-eac-nvidia-open linux-cachyos-eac-nvidia-580xx linux-cachyos-eac-r8125; do
-  if pacman -Qi "$mod_pkg" &>/dev/null; then
-    EAC_PKGS+=("$mod_pkg")
-  fi
-done
-
 echo "[+] Upgrading EAC packages: ${EAC_PKGS[*]}"
 pacman -S --noconfirm "${EAC_PKGS[@]}"
 
-# Prevent sbctl from overwriting CachyOS's EAC signatures
+if [ -f /boot/vmlinuz-linux-cachyos-eac ]; then
+  mkinitcpio -k /boot/vmlinuz-linux-cachyos-eac -g /boot/initramfs-linux-cachyos-eac-fallback.img -S autodetect
+fi
+
 if command -v sbctl &>/dev/null; then
   sbctl remove-file /boot/vmlinuz-linux-cachyos-eac 2>/dev/null || true
   sbctl remove-file /boot/EFI/cachyos-eac/systemd-bootx64.efi 2>/dev/null || true
