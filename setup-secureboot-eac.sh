@@ -7,10 +7,55 @@ if [ "$EUID" -ne 0 ]; then
   exit 1
 fi
 
-FLAG_FILE="/etc/hasranbefore/true.txt"
+FLAG_FILE="/etc/hasrunbefore/true.txt"
 BACKUP_DIR="/etc/hasranbefore"
 PACMAN_CONF="/etc/pacman.conf"
 CACHYOS_KEY="F3B607488DB35A47"
+
+EAC_IGNORE_PKGS=(
+  linux-cachyos-eac
+  cachyos-eac-signing-key
+  systemd-boot-cachyos-signed
+  cachyos-eac-grub-hook
+  cachyos-settings
+  cachyos-keyring
+  cachyos-mirrorlist
+)
+
+for mod_pkg in linux-cachyos-eac-nvidia-open linux-cachyos-eac-nvidia-580xx linux-cachyos-eac-r8125; do
+  if pacman -Qi "$mod_pkg" &>/dev/null; then
+    EAC_IGNORE_PKGS+=("$mod_pkg")
+  fi
+done
+
+configure_ignore_pkg() {
+  # Remove old hardcoded IgnorePkg line if present
+  sed -i '/^IgnorePkg = llvm llvm-libs clang clang-libs lld compiler-rt pahole$/d' "$PACMAN_CONF"
+
+  local current_ignore
+  current_ignore=$(grep -E '^IgnorePkg\s*=' "$PACMAN_CONF" | head -n1 || true)
+
+  if [ -z "$current_ignore" ]; then
+    local pkg_list="${EAC_IGNORE_PKGS[*]}"
+    sed -i "/^\[options\]/a IgnorePkg = ${pkg_list}" "$PACMAN_CONF"
+    echo "[+] Added IgnorePkg rule for CachyOS EAC packages in $PACMAN_CONF."
+    return
+  fi
+
+  local updated_line="$current_ignore"
+  for pkg in "${EAC_IGNORE_PKGS[@]}"; do
+    if ! grep -qw "$pkg" <<< "$updated_line"; then
+      updated_line="${updated_line} ${pkg}"
+    fi
+  done
+
+  if [ "$updated_line" != "$current_ignore" ]; then
+    sed -i "s|^${current_ignore}|${updated_line}|" "$PACMAN_CONF"
+    echo "[+] Updated IgnorePkg rule with missing CachyOS EAC packages in $PACMAN_CONF."
+  else
+    echo "[+] CachyOS EAC packages are already present in IgnorePkg."
+  fi
+}
 
 enable_cachyos_repo() {
   sed -i -E 's/^#+\s*\[cachyos\]/[cachyos]/; s/^#+\s*(Include\s*=\s*\/etc\/pacman\.d\/cachyos-mirrorlist)/\1/' "$PACMAN_CONF"
@@ -56,21 +101,13 @@ if [ "$EUID" -ne 0 ]; then
   exit 1
 fi
 
+SCRIPT_VERSION="1.1.0"
 PACMAN_CONF="/etc/pacman.conf"
-
-enable_cachyos() {
-  sed -i -E 's/^#+\s*\[cachyos\]/[cachyos]/; s/^#+\s*(Include\s*=\s*\/etc\/pacman\.d\/cachyos-mirrorlist)/\1/' "$PACMAN_CONF"
-}
-
-disable_cachyos() {
-  sed -i -E 's/^\[cachyos\]/#[cachyos]/; s/^(Include\s*=\s*\/etc\/pacman\.d\/cachyos-mirrorlist)/#\1/' "$PACMAN_CONF"
-}
-
-trap disable_cachyos EXIT
-
-echo "[+] Enabling [cachyos] temporarily to update EAC packages only..."
-enable_cachyos
-pacman -Sy
+CACHYOS_KEY="F3B607488DB35A47"
+STATE_DIR="/etc/hasranbefore"
+FIRST_RUN_FLAG="$STATE_DIR/update-cachyOS.txt"
+VERSION_CONF="$STATE_DIR/version.conf"
+INSTALL_PATH="/usr/local/bin/update-cachyos"
 
 EAC_PKGS=(
   linux-cachyos-eac
@@ -86,10 +123,110 @@ for mod_pkg in linux-cachyos-eac-nvidia-open linux-cachyos-eac-nvidia-580xx linu
   fi
 done
 
+ensure_ignore_pkg() {
+  local ignore_list=("${EAC_PKGS[@]}" cachyos-keyring cachyos-mirrorlist)
+  local current_ignore
+  current_ignore=$(grep -E '^IgnorePkg\s*=' "$PACMAN_CONF" | head -n1 || true)
+
+  if [ -z "$current_ignore" ]; then
+    sed -i "/^\[options\]/a IgnorePkg = ${ignore_list[*]}" "$PACMAN_CONF"
+    return
+  fi
+
+  local updated_line="$current_ignore"
+  for pkg in "${ignore_list[@]}"; do
+    if ! grep -qw "$pkg" <<< "$updated_line"; then
+      updated_line="${updated_line} ${pkg}"
+    fi
+  done
+
+  if [ "$updated_line" != "$current_ignore" ]; then
+    sed -i "s|^${current_ignore}|${updated_line}|" "$PACMAN_CONF"
+  fi
+}
+
+check_self_update() {
+  mkdir -p "$STATE_DIR"
+  local recorded_version=""
+  if [ -f "$VERSION_CONF" ]; then
+    recorded_version=$(grep -E '^UPDATE_CACHYOS_VERSION=' "$VERSION_CONF" | cut -d'=' -f2- | tr -d '"' || true)
+  fi
+
+  if [ "$recorded_version" = "$SCRIPT_VERSION" ]; then
+    return 0
+  fi
+
+  cat << VEOF > "$VERSION_CONF"
+UPDATE_CACHYOS_VERSION="$SCRIPT_VERSION"
+VEOF
+
+  local src_script
+  src_script="$(readlink -f "${BASH_SOURCE[0]}")"
+  if [ "$src_script" != "$INSTALL_PATH" ]; then
+    read -p "[?] Script version is ${SCRIPT_VERSION} (previous: ${recorded_version:-none}). Reinstall/update to ${INSTALL_PATH} for 'sudo update-cachyos'? [y/N]: " reinstall_choice
+    case "$reinstall_choice" in
+      y|Y )
+        install -o root -g root -m 0755 "$src_script" "$INSTALL_PATH"
+        echo "[+] Installed/updated to $INSTALL_PATH. Run anytime with: sudo update-cachyos"
+        ;;
+      * )
+        echo "[+] Skipping reinstall to $INSTALL_PATH."
+        ;;
+    esac
+  fi
+}
+
+if [ ! -f "$FIRST_RUN_FLAG" ]; then
+  mkdir -p "$STATE_DIR"
+  echo "true" > "$FIRST_RUN_FLAG"
+  SCRIPT_SOURCE="$(readlink -f "${BASH_SOURCE[0]}")"
+  if [ "$SCRIPT_SOURCE" != "$INSTALL_PATH" ]; then
+    read -p "[?] First run detected. Install this script so you can run 'sudo update-cachyos' from anywhere? [y/N]: " install_choice
+    case "$install_choice" in
+      y|Y )
+        install -o root -g root -m 0755 "$SCRIPT_SOURCE" "$INSTALL_PATH"
+        echo "[+] Installed! From now on, run: sudo update-cachyos"
+        ;;
+      * )
+        echo "[+] Skipping installation to $INSTALL_PATH."
+        ;;
+    esac
+  fi
+fi
+
+check_self_update
+ensure_ignore_pkg
+
+enable_cachyos() {
+  sed -i -E 's/^#+\s*\[cachyos\]/[cachyos]/; s/^#+\s*(Include\s*=\s*\/etc\/pacman\.d\/cachyos-mirrorlist)/\1/' "$PACMAN_CONF"
+}
+
+disable_cachyos() {
+  sed -i -E 's/^\[cachyos\]/#[cachyos]/; s/^(Include\s*=\s*\/etc\/pacman\.d\/cachyos-mirrorlist)/#\1/' "$PACMAN_CONF"
+}
+
+trap disable_cachyos EXIT
+
+if ! pacman-key --list-keys "$CACHYOS_KEY" &>/dev/null; then
+  pacman-key --recv-keys "$CACHYOS_KEY" --keyserver keyserver.ubuntu.com
+  pacman-key --lsign-key "$CACHYOS_KEY"
+fi
+
+if ! grep -q 'cachyos' "$PACMAN_CONF"; then
+  cat << 'EOF' >> "$PACMAN_CONF"
+
+#[cachyos]
+#Include = /etc/pacman.d/cachyos-mirrorlist
+EOF
+fi
+
+echo "[+] Enabling [cachyos] temporarily to update EAC packages only..."
+enable_cachyos
+pacman -Sy
+
 echo "[+] Upgrading EAC packages: ${EAC_PKGS[*]}"
 pacman -S --noconfirm "${EAC_PKGS[@]}"
 
-# Ensure fallback initramfs exists for GRUB recovery entry
 if [ -f /boot/vmlinuz-linux-cachyos-eac ]; then
   mkinitcpio -k /boot/vmlinuz-linux-cachyos-eac -g /boot/initramfs-linux-cachyos-eac-fallback.img -S autodetect
 fi
@@ -111,10 +248,8 @@ HELPEREOF
 }
 
 apply_configs_and_rebuild() {
-  # Clean up any legacy global IgnorePkg line if present
-  sed -i '/^IgnorePkg = llvm llvm-libs clang clang-libs lld compiler-rt pahole$/d' "$PACMAN_CONF"
+  configure_ignore_pkg
 
-  # Seed /etc/kernel/cmdline from /proc/cmdline if missing
   if [ ! -f /etc/kernel/cmdline ]; then
     echo "[!] /etc/kernel/cmdline does not exist."
     read -p "[?] Do you want to copy /proc/cmdline to /etc/kernel/cmdline just in case so pacman/mkinitcpio doesn't hit errors? [y/N]: " cmdline_choice
@@ -151,7 +286,6 @@ apply_configs_and_rebuild() {
       INSTALL_CACHYOS=true
       prepare_cachyos_repo_entry
 
-      # Remove custom UKI preset/files for cachyos-eac so sbctl never self-signs it
       rm -f /etc/mkinitcpio.d/linux-cachyos-eac.preset
       rm -f /boot/EFI/Linux/cachyos-eac.efi /boot/EFI/Linux/cachyos-eac-fallback.efi
       sbctl remove-bundle /boot/EFI/Linux/cachyos-eac.efi 2>/dev/null || true
@@ -160,7 +294,6 @@ apply_configs_and_rebuild() {
       sbctl remove-file /boot/EFI/Linux/cachyos-eac-fallback.efi 2>/dev/null || true
       sbctl remove-file /boot/vmlinuz-linux-cachyos-eac 2>/dev/null || true
 
-      # Remove linux-cachyos-eac-headers if present (DKMS modules are blocked under EAC lockdown)
       if pacman -Qi linux-cachyos-eac-headers &>/dev/null; then
         echo "[+] Removing linux-cachyos-eac-headers (DKMS modules are blocked under EAC lockdown)..."
         pacman -Rns --noconfirm linux-cachyos-eac-headers
@@ -174,7 +307,6 @@ apply_configs_and_rebuild() {
         sbsigntools tpm2-tools efibootmgr \
         cachyos-eac-signing-key systemd-boot-cachyos-signed cachyos-eac-grub-hook cachyos-settings
 
-      # Reinstall linux-cachyos-eac cleanly so upstream CachyOS signature is guaranteed intact
       pacman -S --noconfirm linux-cachyos-eac
       sbctl remove-file /boot/vmlinuz-linux-cachyos-eac 2>/dev/null || true
 
@@ -188,11 +320,9 @@ apply_configs_and_rebuild() {
       disable_cachyos_repo
       trap - EXIT
 
-      # Install /usr/local/bin/update-cachyos helper
       echo "[+] Installing /usr/local/bin/update-cachyos command..."
       install_update_cachyos_helper
 
-      # Append CachyOS EAC CA to Secure Boot db once without re-enrolling existing keys
       if command -v sbctl &>/dev/null; then
         if ! sbctl list-enrolled-keys 2>/dev/null | grep -qi "CachyOS EAC CA"; then
           echo "[+] Appending CachyOS EAC CA to Secure Boot db (keeping your existing keys)..."
@@ -207,20 +337,17 @@ apply_configs_and_rebuild() {
       ;;
   esac
 
-  # Append nvidia parameter to GRUB command line if chosen and missing
   CURRENT_CMDLINE=$(grep "^GRUB_CMDLINE_LINUX_DEFAULT=" /etc/default/grub 2>/dev/null | cut -d'"' -f2 || true)
   if [[ "$CURRENT_CMDLINE" != *"nvidia-drm.modeset=1"* ]] && [ -n "$EXTRA_PARAMS" ]; then
     NEW_CMDLINE="${CURRENT_CMDLINE}${EXTRA_PARAMS}"
     sed -i "s|^GRUB_CMDLINE_LINUX_DEFAULT=.*|GRUB_CMDLINE_LINUX_DEFAULT=\"${NEW_CMDLINE}\"|" /etc/default/grub
   fi
 
-  # Set clean timeout to 5 seconds and enable os-prober for Windows
   sed -i 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=5/' /etc/default/grub 2>/dev/null || echo "GRUB_TIMEOUT=5" >> /etc/default/grub
   sed -i 's/^#\?GRUB_DISABLE_OS_PROBER=.*/GRUB_DISABLE_OS_PROBER=false/' /etc/default/grub 2>/dev/null || echo "GRUB_DISABLE_OS_PROBER=false" >> /etc/default/grub
 
   mkdir -p "$BACKUP_DIR"
 
-  # Move 10_linux into the flag folder directory as 10_linux.bak so GRUB ignores it completely
   if [ -f /etc/grub.d/10_linux ]; then
     echo "[+] Moving /etc/grub.d/10_linux to $BACKUP_DIR/10_linux.bak..."
     mv /etc/grub.d/10_linux "$BACKUP_DIR/10_linux.bak"
@@ -243,7 +370,6 @@ fallback_uki="/boot/EFI/Linux/arch-linux-fallback.efi"
 fallback_options="-S autodetect"
 PRESETEOF
 
-  # Remove conflicting sbctl bundles targeting the stock Arch mkinitcpio UKI paths
   sbctl remove-bundle /boot/EFI/Linux/arch-linux.efi 2>/dev/null || true
   sbctl remove-bundle /boot/EFI/Linux/arch-linux-fallback.efi 2>/dev/null || true
   echo "[+] Removed sbctl bundles for Arch default and fallback UKIs (if present)."
@@ -251,7 +377,6 @@ PRESETEOF
   echo "[+] Generating UKI bundles via mkinitcpio..."
   mkinitcpio -P
 
-  # Ensure fallback initramfs exists for CachyOS EAC recovery mode entry
   if [ -f /boot/vmlinuz-linux-cachyos-eac ]; then
     echo "[+] Generating fallback initramfs for linux-cachyos-eac recovery entry..."
     mkinitcpio -k /boot/vmlinuz-linux-cachyos-eac -g /boot/initramfs-linux-cachyos-eac-fallback.img -S autodetect
@@ -260,11 +385,9 @@ PRESETEOF
   echo "[+] Reinstalling GRUB with shim verification bypassed and TPM support..."
   grub-install --target=x86_64-efi --efi-directory=/boot --bootloader-id=GRUB --modules="tpm" --disable-shim-lock
 
-  # Run official CachyOS eac-setup first so CachyOS-signed systemd-boot EFI binary & entries are deployed
   if [ "$INSTALL_CACHYOS" = true ] && command -v eac-setup &>/dev/null; then
     echo "[+] Running CachyOS eac-setup to deploy verified CachyOS systemd-boot EFI binary..."
     eac-setup -y || eac-setup || true
-    # Ensure GRUB remains the primary UEFI BootOrder first entry
     GRUB_BOOT_NUM=$(efibootmgr | grep -i "GRUB" | head -n1 | sed -E 's/^Boot([0-9A-Fa-f]{4}).*/\1/')
     if [ -n "$GRUB_BOOT_NUM" ]; then
       CURRENT_ORDER=$(efibootmgr | grep "^BootOrder:" | awk '{print $2}' | tr ',' '\n' | grep -v "^${GRUB_BOOT_NUM}$" | paste -sd, -)
@@ -274,14 +397,12 @@ PRESETEOF
         efibootmgr -o "${GRUB_BOOT_NUM}" >/dev/null 2>&1 || true
       fi
     fi
-    # Ensure sbctl does not track CachyOS signed files
     sbctl remove-file /boot/vmlinuz-linux-cachyos-eac 2>/dev/null || true
     sbctl remove-file /boot/EFI/systemd/systemd-bootx64.efi 2>/dev/null || true
     sbctl remove-file /boot/EFI/cachyos-eac/systemd-bootx64.efi 2>/dev/null || true
   fi
 
-  # Clean up old conflicting custom files
-  rm -f /etc/grub.d/40_custom /etc/grub.d/41_custom /etc/grub.d/05_custom_uki
+  rm -f /etc/grub.d/40_custom /etc/grub.d/41_custom /etc/grub.d/05_custom_uki /etc/grub.d/*.bak
 
   CACHY_MAIN_ENTRY=""
   CACHY_ADVANCED_ENTRIES=""
@@ -409,7 +530,7 @@ HOOKV2EOF
 if [ -f "$FLAG_FILE" ]; then
   echo "[+] Previous run flag detected at $FLAG_FILE."
   read -p "[?] Do you only want to update/fix GRUB, UKIs, and EAC setup without re-enrolling keys? [y/N]: " choice
-  case "$choice" in
+  case "$choice" in 
     y|Y )
       echo "[+] Running quick update..."
       apply_configs_and_rebuild
