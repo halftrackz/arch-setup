@@ -6,7 +6,21 @@ if [ "$EUID" -ne 0 ]; then
   exit 1
 fi
 
-SCRIPT_VERSION="1.2.0"
+FORCE_REINSTALL=false
+for arg in "$@"; do
+  case "$arg" in
+    --force|-f)
+      FORCE_REINSTALL=true
+      ;;
+    *)
+      echo "[-] Unknown option: $arg"
+      echo "Usage: sudo update-cachyos [--force|-f]"
+      exit 1
+      ;;
+  esac
+done
+
+SCRIPT_VERSION="1.3.0"
 PACMAN_CONF="/etc/pacman.conf"
 CACHYOS_KEY="F3B607488DB35A47"
 STATE_DIR="/etc/hasranbefore"
@@ -131,20 +145,24 @@ echo "[+] Enabling [cachyos] temporarily to check for EAC updates..."
 enable_cachyos
 pacman -Sy
 
-mapfile -t UPGRADABLE_PKGS < <(pacman -Qu "${EAC_PKGS[@]}" 2>/dev/null | awk '{print $1}')
-
-if [ "${#UPGRADABLE_PKGS[@]}" -eq 0 ]; then
-  echo "[+] All CachyOS EAC packages are already up to date. Nothing to upgrade."
-  disable_cachyos
-  trap - EXIT
-  echo "[SUCCESS] Checked EAC updates and [cachyos] is commented out again."
-  exit 0
+if [ "$FORCE_REINSTALL" = true ]; then
+  TARGET_PKGS=("${EAC_PKGS[@]}")
+  echo "[+] --force specified: reinstalling all EAC packages: ${TARGET_PKGS[*]}"
+else
+  mapfile -t TARGET_PKGS < <(pacman -Qu "${EAC_PKGS[@]}" 2>/dev/null | awk '{print $1}')
+  if [ "${#TARGET_PKGS[@]}" -eq 0 ]; then
+    echo "[+] All CachyOS EAC packages are already up to date. Nothing to upgrade."
+    disable_cachyos
+    trap - EXIT
+    echo "[SUCCESS] Checked EAC updates and [cachyos] is commented out again."
+    exit 0
+  fi
+  echo "[+] Upgrading available EAC updates: ${TARGET_PKGS[*]}"
 fi
 
-echo "[+] Upgrading available EAC updates: ${UPGRADABLE_PKGS[*]}"
-pacman -S --noconfirm "${UPGRADABLE_PKGS[@]}"
+pacman -S --noconfirm "${TARGET_PKGS[@]}"
 
-if [[ " ${UPGRADABLE_PKGS[*]} " == *" linux-cachyos-eac "* ]] && [ -f /boot/vmlinuz-linux-cachyos-eac ]; then
+if [[ " ${TARGET_PKGS[*]} " == *" linux-cachyos-eac "* ]] && [ -f /boot/vmlinuz-linux-cachyos-eac ]; then
   mkinitcpio -k /boot/vmlinuz-linux-cachyos-eac -g /boot/initramfs-linux-cachyos-eac-fallback.img -S autodetect
 fi
 
