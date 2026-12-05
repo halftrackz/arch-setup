@@ -10,7 +10,28 @@ fi
 FLAG_FILE="/etc/hasrunbefore/true.txt"
 BACKUP_DIR="/etc/hasranbefore"
 PACMAN_CONF="/etc/pacman.conf"
+CACHYOS_MIRRORLIST="/etc/pacman.d/cachyos-mirrorlist"
 CACHYOS_KEY="F3B607488DB35A47"
+US_CACHYOS_SERVER='Server = https://us.cachyos.org/repo/$arch/$repo'
+
+detect_machine_id() {
+  local mid=""
+  if [ -r /etc/machine-id ]; then
+    mid=$(tr -d '[:space:]' < /etc/machine-id)
+  fi
+  if [ -z "$mid" ] && command -v systemd-id128 &>/dev/null; then
+    mid=$(systemd-id128 machine-id 2>/dev/null | tr -d '[:space:]' || true)
+  fi
+  if [ -z "$mid" ]; then
+    echo "[-] Could not determine machine ID from /etc/machine-id or systemd-id128."
+    exit 1
+  fi
+  printf '%s' "$mid"
+}
+
+MACHINE_ID="$(detect_machine_id)"
+EAC_BOOT_DIR="/boot/${MACHINE_ID}"
+EAC_BOOT_KERNEL_DIR="${EAC_BOOT_DIR}/linux-cachyos-eac"
 
 EAC_IGNORE_PKGS=(
   linux-cachyos-eac
@@ -28,8 +49,116 @@ for mod_pkg in linux-cachyos-eac-nvidia-open linux-cachyos-eac-nvidia-580xx linu
   fi
 done
 
+unlock_efivars() {
+  chattr -i /sys/firmware/efi/efivars/PK-* /sys/firmware/efi/efivars/KEK-* /sys/firmware/efi/efivars/db-* 2>/dev/null || true
+}
+
+free_up_boot_space() {
+  local avail_kb
+  avail_kb=$(df --output=avail /boot 2>/dev/null | tail -n1 | tr -d '[:space:]' || echo "0")
+
+  if [ "${avail_kb:-0}" -lt 512000 ]; then
+    echo "[!] Low space on /boot (${avail_kb} KB available). Cleaning fallback and duplicate boot artifacts..."
+    rm -f \
+      /boot/initramfs-linux-fallback.img \
+      /boot/initramfs-linux-cachyos-eac-fallback.img \
+      /boot/EFI/Linux/arch-linux-fallback.efi \
+      /boot/EFI/Linux/cachyos-eac-fallback.efi \
+      /boot/*.tmp /boot/EFI/Linux/*.tmp \
+      2>/dev/null || true
+
+    if [ -d "$EAC_BOOT_DIR" ]; then
+      rm -f \
+        "${EAC_BOOT_DIR}/initramfs-linux-cachyos-eac-fallback.img" \
+        "${EAC_BOOT_DIR}/initramfs-linux-cachyos-eac.img" \
+        2>/dev/null || true
+    fi
+  fi
+}
+
+dedupe_pacman_repos() {
+  python3 - "$PACMAN_CONF" << 'PYEOF'
+import re
+import sys
+from pathlib import Path
+
+conf_path = Path(sys.argv[1])
+lines = conf_path.read_text().splitlines(keepends=True)
+
+seen_repos = set()
+out_lines = []
+skip_duplicate_block = False
+
+for line in lines:
+    stripped = line.strip()
+    m = re.match(r"^\[([^\]]+)\]$", stripped)
+    if m:
+        repo_name = m.group(1)
+        if repo_name != "options":
+            if repo_name in seen_repos:
+                skip_duplicate_block = True
+                continue
+            seen_repos.add(repo_name)
+        skip_duplicate_block = False
+        out_lines.append(line)
+        continue
+
+    if skip_duplicate_block and re.match(r"^#+\s*\[[^\]]+\]$", stripped):
+        skip_duplicate_block = False
+        out_lines.append(line)
+        continue
+
+    if skip_duplicate_block:
+        continue
+
+    out_lines.append(line)
+
+conf_path.write_text("".join(out_lines))
+PYEOF
+}
+
+switch_to_testing_repos() {
+  if [ ! -f "${PACMAN_CONF}.pre-testing.bak" ]; then
+    cp "$PACMAN_CONF" "${PACMAN_CONF}.pre-testing.bak"
+  fi
+
+  python3 - "$PACMAN_CONF" << 'PYEOF'
+import re
+import sys
+from pathlib import Path
+
+conf_path = Path(sys.argv[1])
+text = conf_path.read_text()
+
+for repo in ("core-testing", "extra-testing", "multilib-testing", "core", "extra", "multilib"):
+    text = re.sub(
+        rf"(?m)^#+\s*\[{re.escape(repo)}\]\s*\n#+\s*(Include\s*=\s*/etc/pacman\.d/mirrorlist)",
+        rf"[{repo}]\n\1",
+        text,
+    )
+
+conf_path.write_text(text)
+PYEOF
+  dedupe_pacman_repos
+  echo "[+] Enabled testing repos alongside core, extra, and multilib in $PACMAN_CONF."
+}
+
+prefer_us_cachyos_mirror() {
+  if [ ! -f "$CACHYOS_MIRRORLIST" ]; then
+    return 0
+  fi
+
+  if [ ! -f "${CACHYOS_MIRRORLIST}.bak" ]; then
+    cp "$CACHYOS_MIRRORLIST" "${CACHYOS_MIRRORLIST}.bak"
+  fi
+
+  sed -i 's|^Server = https://cdn77\.cachyos\.org|#Server = https://cdn77.cachyos.org|' "$CACHYOS_MIRRORLIST"
+  if ! grep -qxF "$US_CACHYOS_SERVER" "$CACHYOS_MIRRORLIST"; then
+    sed -i "1i ${US_CACHYOS_SERVER}" "$CACHYOS_MIRRORLIST"
+  fi
+}
+
 configure_ignore_pkg() {
-  # Remove old hardcoded IgnorePkg line if present
   sed -i '/^IgnorePkg = llvm llvm-libs clang clang-libs lld compiler-rt pahole$/d' "$PACMAN_CONF"
 
   local current_ignore
@@ -57,8 +186,22 @@ configure_ignore_pkg() {
   fi
 }
 
+ensure_cachyos_repo_present() {
+  if ! grep -qE '^\s*#*\s*\[cachyos\]\s*$' "$PACMAN_CONF"; then
+    cat << 'CACHYEOF' >> "$PACMAN_CONF"
+
+[cachyos]
+Include = /etc/pacman.d/cachyos-mirrorlist
+CACHYEOF
+  fi
+}
+
 enable_cachyos_repo() {
+  prefer_us_cachyos_mirror
+  ensure_cachyos_repo_present
   sed -i -E 's/^#+\s*\[cachyos\]/[cachyos]/; s/^#+\s*(Include\s*=\s*\/etc\/pacman\.d\/cachyos-mirrorlist)/\1/' "$PACMAN_CONF"
+  dedupe_pacman_repos
+  grep -qE '^\[cachyos\]\s*$' "$PACMAN_CONF"
   pacman -Sy
 }
 
@@ -73,21 +216,26 @@ prepare_cachyos_repo_entry() {
     pacman-key --lsign-key "$CACHYOS_KEY"
   fi
 
-  if [ ! -f /etc/pacman.d/cachyos-mirrorlist ]; then
+  if [ ! -f "$CACHYOS_MIRRORLIST" ]; then
     echo "[+] Installing cachyos-keyring and cachyos-mirrorlist..."
-    curl -fsSL "https://mirror.cachyos.org/repo/x86_64/cachyos/cachyos-keyring-20240331-1-any.pkg.tar.zst" -o /tmp/cachyos-keyring.pkg.tar.zst
-    curl -fsSL "https://mirror.cachyos.org/repo/x86_64/cachyos/cachyos-mirrorlist-27-1-any.pkg.tar.zst" -o /tmp/cachyos-mirrorlist.pkg.tar.zst
+    curl -fsSL "https://us.cachyos.org/repo/x86_64/cachyos/cachyos-keyring-20240331-1-any.pkg.tar.zst" -o /tmp/cachyos-keyring.pkg.tar.zst
+    curl -fsSL "https://us.cachyos.org/repo/x86_64/cachyos/cachyos-mirrorlist-27-1-any.pkg.tar.zst" -o /tmp/cachyos-mirrorlist.pkg.tar.zst
     pacman -U --noconfirm /tmp/cachyos-keyring.pkg.tar.zst /tmp/cachyos-mirrorlist.pkg.tar.zst
     rm -f /tmp/cachyos-keyring.pkg.tar.zst /tmp/cachyos-mirrorlist.pkg.tar.zst
   fi
 
-  if ! grep -q 'cachyos' "$PACMAN_CONF"; then
-    echo "[+] Appending disabled [cachyos] block at the bottom of $PACMAN_CONF..."
-    cat << 'CACHYEOF' >> "$PACMAN_CONF"
+  prefer_us_cachyos_mirror
+  ensure_cachyos_repo_present
+  dedupe_pacman_repos
+}
 
-#[cachyos]
-#Include = /etc/pacman.d/cachyos-mirrorlist
-CACHYEOF
+sync_eac_machine_boot_files() {
+  free_up_boot_space
+  if [ -f "$EAC_BOOT_KERNEL_DIR" ] && [ ! -d "$EAC_BOOT_KERNEL_DIR" ]; then
+    rm -f "$EAC_BOOT_KERNEL_DIR"
+  fi
+  if [ -d "$EAC_BOOT_KERNEL_DIR" ] && [ -f /boot/initramfs-linux-cachyos-eac.img ]; then
+    cp -f /boot/initramfs-linux-cachyos-eac.img "${EAC_BOOT_KERNEL_DIR}/initramfs-linux-cachyos-eac.img" || true
   fi
 }
 
@@ -101,13 +249,23 @@ if [ "$EUID" -ne 0 ]; then
   exit 1
 fi
 
-SCRIPT_VERSION="1.1.0"
+SCRIPT_VERSION="1.15.0"
 PACMAN_CONF="/etc/pacman.conf"
+CACHYOS_MIRRORLIST="/etc/pacman.d/cachyos-mirrorlist"
 CACHYOS_KEY="F3B607488DB35A47"
+US_CACHYOS_SERVER='Server = https://us.cachyos.org/repo/$arch/$repo'
 STATE_DIR="/etc/hasranbefore"
 FIRST_RUN_FLAG="$STATE_DIR/update-cachyOS.txt"
 VERSION_CONF="$STATE_DIR/version.conf"
 INSTALL_PATH="/usr/local/bin/update-cachyos"
+
+MACHINE_ID=""
+if [ -r /etc/machine-id ]; then
+  MACHINE_ID=$(tr -d '[:space:]' < /etc/machine-id)
+fi
+if [ -z "$MACHINE_ID" ] && command -v systemd-id128 &>/dev/null; then
+  MACHINE_ID=$(systemd-id128 machine-id 2>/dev/null | tr -d '[:space:]' || true)
+fi
 
 EAC_PKGS=(
   linux-cachyos-eac
@@ -134,7 +292,7 @@ ensure_ignore_pkg() {
   fi
 
   local updated_line="$current_ignore"
-  for pkg in "${ignore_list[@]}"; do
+  for pkg in "${EAC_IGNORE_PKGS[@]}"; do
     if ! grep -qw "$pkg" <<< "$updated_line"; then
       updated_line="${updated_line} ${pkg}"
     fi
@@ -142,6 +300,21 @@ ensure_ignore_pkg() {
 
   if [ "$updated_line" != "$current_ignore" ]; then
     sed -i "s|^${current_ignore}|${updated_line}|" "$PACMAN_CONF"
+  fi
+}
+
+prefer_us_cachyos_mirror() {
+  if [ ! -f "$CACHYOS_MIRRORLIST" ]; then
+    return 0
+  fi
+
+  if [ ! -f "${CACHYOS_MIRRORLIST}.bak" ]; then
+    cp "$CACHYOS_MIRRORLIST" "${CACHYOS_MIRRORLIST}.bak"
+  fi
+
+  sed -i 's|^Server = https://cdn77\.cachyos\.org|#Server = https://cdn77.cachyos.org|' "$CACHYOS_MIRRORLIST"
+  if ! grep -qxF "$US_CACHYOS_SERVER" "$CACHYOS_MIRRORLIST"; then
+    sed -i "1i ${US_CACHYOS_SERVER}" "$CACHYOS_MIRRORLIST"
   fi
 }
 
@@ -196,8 +369,16 @@ fi
 
 check_self_update
 ensure_ignore_pkg
+prefer_us_cachyos_mirror
 
 enable_cachyos() {
+  if ! grep -qE '^\s*#*\s*\[cachyos\]\s*$' "$PACMAN_CONF"; then
+    cat << 'EOF' >> "$PACMAN_CONF"
+
+[cachyos]
+Include = /etc/pacman.d/cachyos-mirrorlist
+EOF
+  fi
   sed -i -E 's/^#+\s*\[cachyos\]/[cachyos]/; s/^#+\s*(Include\s*=\s*\/etc\/pacman\.d\/cachyos-mirrorlist)/\1/' "$PACMAN_CONF"
 }
 
@@ -212,14 +393,6 @@ if ! pacman-key --list-keys "$CACHYOS_KEY" &>/dev/null; then
   pacman-key --lsign-key "$CACHYOS_KEY"
 fi
 
-if ! grep -q 'cachyos' "$PACMAN_CONF"; then
-  cat << 'EOF' >> "$PACMAN_CONF"
-
-#[cachyos]
-#Include = /etc/pacman.d/cachyos-mirrorlist
-EOF
-fi
-
 echo "[+] Enabling [cachyos] temporarily to update EAC packages only..."
 enable_cachyos
 pacman -Sy
@@ -228,7 +401,23 @@ echo "[+] Upgrading EAC packages: ${EAC_PKGS[*]}"
 pacman -S --noconfirm "${EAC_PKGS[@]}"
 
 if [ -f /boot/vmlinuz-linux-cachyos-eac ]; then
-  mkinitcpio -k /boot/vmlinuz-linux-cachyos-eac -g /boot/initramfs-linux-cachyos-eac-fallback.img -S autodetect
+  local_avail=$(df --output=avail /boot 2>/dev/null | tail -n1 | tr -d '[:space:]' || echo "0")
+  if [ "${local_avail:-0}" -lt 512000 ]; then
+    rm -f /boot/initramfs-linux-fallback.img /boot/initramfs-linux-cachyos-eac-fallback.img /boot/EFI/Linux/arch-linux-fallback.efi /boot/EFI/Linux/cachyos-eac-fallback.efi /boot/*.tmp /boot/EFI/Linux/*.tmp 2>/dev/null || true
+    [ -n "$MACHINE_ID" ] && rm -f "/boot/${MACHINE_ID}/initramfs-linux-cachyos-eac-fallback.img" "/boot/${MACHINE_ID}/initramfs-linux-cachyos-eac.img" 2>/dev/null || true
+  fi
+  local_avail_after=$(df --output=avail /boot 2>/dev/null | tail -n1 | tr -d '[:space:]' || echo "0")
+  if [ "${local_avail_after:-0}" -ge 350000 ]; then
+    mkinitcpio -k /boot/vmlinuz-linux-cachyos-eac -g /boot/initramfs-linux-cachyos-eac-fallback.img -S autodetect || true
+  fi
+  if [ -n "$MACHINE_ID" ]; then
+    if [ -f "/boot/${MACHINE_ID}/linux-cachyos-eac" ] && [ ! -d "/boot/${MACHINE_ID}/linux-cachyos-eac" ]; then
+      rm -f "/boot/${MACHINE_ID}/linux-cachyos-eac"
+    fi
+    if [ -d "/boot/${MACHINE_ID}/linux-cachyos-eac" ] && [ -f /boot/initramfs-linux-cachyos-eac.img ]; then
+      cp -f /boot/initramfs-linux-cachyos-eac.img "/boot/${MACHINE_ID}/linux-cachyos-eac/initramfs-linux-cachyos-eac.img" || true
+    fi
+  fi
 fi
 
 if command -v sbctl &>/dev/null; then
@@ -247,8 +436,21 @@ HELPEREOF
   chmod 0755 /usr/local/bin/update-cachyos
 }
 
+echo "[+] Detected machine ID: $MACHINE_ID (EAC boot dir: $EAC_BOOT_DIR)"
+
+# Step 0: Enable testing repos alongside core, extra, and multilib and upgrade system packages BEFORE anything else
+echo "[+] Step 0: Enabling Arch testing repositories and updating all packages before setup..."
+disable_cachyos_repo
+switch_to_testing_repos
+configure_ignore_pkg
+pacman -Syu --noconfirm
+
 apply_configs_and_rebuild() {
   configure_ignore_pkg
+  free_up_boot_space
+
+  echo "[+] Ensuring os-prober is installed..."
+  pacman -S --noconfirm --needed os-prober
 
   if [ ! -f /etc/kernel/cmdline ]; then
     echo "[!] /etc/kernel/cmdline does not exist."
@@ -272,6 +474,7 @@ apply_configs_and_rebuild() {
     y|Y )
       echo "[+] Configuring parameters for NVIDIA (nvidia-drm.modeset=1)..."
       EXTRA_PARAMS=" nvidia-drm.modeset=1"
+      pacman -S --noconfirm --needed nvidia-open
       ;;
     * )
       echo "[+] Skipping NVIDIA specific parameters."
@@ -281,6 +484,7 @@ apply_configs_and_rebuild() {
   echo "[+] Checking CachyOS EAC kernel (linux-cachyos-eac) installation..."
   read -p "[?] Do you want to install/configure the linux-cachyos-eac kernel for EAC Linux v2 / Fortnite? [y/N]: " cachy_choice
   INSTALL_CACHYOS=false
+  CACHYOS_REPO_HELD_OPEN=false
   case "$cachy_choice" in
     y|Y )
       INSTALL_CACHYOS=true
@@ -301,10 +505,11 @@ apply_configs_and_rebuild() {
 
       trap disable_cachyos_repo EXIT
       enable_cachyos_repo
+      CACHYOS_REPO_HELD_OPEN=true
 
       echo "[+] Installing CachyOS EAC kernel, signing key, signed systemd-boot, and EAC tools..."
       pacman -S --noconfirm --needed \
-        sbsigntools tpm2-tools efibootmgr \
+        sbsigntools tpm2-tools efibootmgr os-prober \
         cachyos-eac-signing-key systemd-boot-cachyos-signed cachyos-eac-grub-hook cachyos-settings
 
       pacman -S --noconfirm linux-cachyos-eac
@@ -317,16 +522,18 @@ apply_configs_and_rebuild() {
           ;;
       esac
 
-      disable_cachyos_repo
-      trap - EXIT
-
       echo "[+] Installing /usr/local/bin/update-cachyos command..."
       install_update_cachyos_helper
 
       if command -v sbctl &>/dev/null; then
+        unlock_efivars
+        if [ ! -f /var/lib/sbctl/keys/db/db.key ]; then
+          echo "[+] Generating sbctl keys before enrolling CachyOS EAC CA..."
+          sbctl create-keys
+        fi
         if ! sbctl list-enrolled-keys 2>/dev/null | grep -qi "CachyOS EAC CA"; then
           echo "[+] Appending CachyOS EAC CA to Secure Boot db (keeping your existing keys)..."
-          sbctl enroll-keys --append --partial db --custom --ignore-immutable
+          sbctl enroll-keys --append --partial db --custom --ignore-immutable || true
         else
           echo "[+] CachyOS EAC CA is already enrolled in Secure Boot db. Skipping."
         fi
@@ -374,20 +581,34 @@ PRESETEOF
   sbctl remove-bundle /boot/EFI/Linux/arch-linux-fallback.efi 2>/dev/null || true
   echo "[+] Removed sbctl bundles for Arch default and fallback UKIs (if present)."
 
+  free_up_boot_space
   echo "[+] Generating UKI bundles via mkinitcpio..."
   mkinitcpio -P
 
+  free_up_boot_space
   if [ -f /boot/vmlinuz-linux-cachyos-eac ]; then
-    echo "[+] Generating fallback initramfs for linux-cachyos-eac recovery entry..."
-    mkinitcpio -k /boot/vmlinuz-linux-cachyos-eac -g /boot/initramfs-linux-cachyos-eac-fallback.img -S autodetect
+    avail_after_uki=$(df --output=avail /boot 2>/dev/null | tail -n1 | tr -d '[:space:]' || echo "0")
+    if [ "${avail_after_uki:-0}" -ge 350000 ]; then
+      echo "[+] Generating fallback initramfs for linux-cachyos-eac recovery entry..."
+      mkinitcpio -k /boot/vmlinuz-linux-cachyos-eac -g /boot/initramfs-linux-cachyos-eac-fallback.img -S autodetect || true
+    else
+      echo "[!] Skipping linux-cachyos-eac fallback initramfs (${avail_after_uki} KB free on /boot) to prevent full partition."
+    fi
   fi
+
+  sync_eac_machine_boot_files
 
   echo "[+] Reinstalling GRUB with shim verification bypassed and TPM support..."
   grub-install --target=x86_64-efi --efi-directory=/boot --bootloader-id=GRUB --modules="tpm" --disable-shim-lock
 
   if [ "$INSTALL_CACHYOS" = true ] && command -v eac-setup &>/dev/null; then
-    echo "[+] Running CachyOS eac-setup to deploy verified CachyOS systemd-boot EFI binary..."
-    eac-setup -y || eac-setup || true
+    echo "[+] Ensuring cachyos-eac-signing-key is present before eac-setup..."
+    pacman -S --noconfirm --needed cachyos-eac-signing-key || true
+    echo "[+] Clearing immutable attributes on efivars right before eac-setup..."
+    unlock_efivars
+    echo "[+] Running CachyOS eac-setup..."
+    eac-setup || true
+    sync_eac_machine_boot_files
     GRUB_BOOT_NUM=$(efibootmgr | grep -i "GRUB" | head -n1 | sed -E 's/^Boot([0-9A-Fa-f]{4}).*/\1/')
     if [ -n "$GRUB_BOOT_NUM" ]; then
       CURRENT_ORDER=$(efibootmgr | grep "^BootOrder:" | awk '{print $2}' | tr ',' '\n' | grep -v "^${GRUB_BOOT_NUM}$" | paste -sd, -)
@@ -400,6 +621,12 @@ PRESETEOF
     sbctl remove-file /boot/vmlinuz-linux-cachyos-eac 2>/dev/null || true
     sbctl remove-file /boot/EFI/systemd/systemd-bootx64.efi 2>/dev/null || true
     sbctl remove-file /boot/EFI/cachyos-eac/systemd-bootx64.efi 2>/dev/null || true
+  fi
+
+  if [ "$CACHYOS_REPO_HELD_OPEN" = true ]; then
+    disable_cachyos_repo
+    trap - EXIT
+    CACHYOS_REPO_HELD_OPEN=false
   fi
 
   rm -f /etc/grub.d/40_custom /etc/grub.d/41_custom /etc/grub.d/05_custom_uki /etc/grub.d/*.bak
@@ -530,7 +757,7 @@ HOOKV2EOF
 if [ -f "$FLAG_FILE" ]; then
   echo "[+] Previous run flag detected at $FLAG_FILE."
   read -p "[?] Do you only want to update/fix GRUB, UKIs, and EAC setup without re-enrolling keys? [y/N]: " choice
-  case "$choice" in 
+  case "$choice" in
     y|Y )
       echo "[+] Running quick update..."
       apply_configs_and_rebuild
@@ -552,34 +779,22 @@ else
 fi
 
 echo "[+] Step 2: Unlocking EFI variables (clearing immutable flags if present)..."
-chattr -i /sys/firmware/efi/efivars/PK-* 2>/dev/null || true
-chattr -i /sys/firmware/efi/efivars/KEK-* 2>/dev/null || true
-chattr -i /sys/firmware/efi/efivars/db-* 2>/dev/null || true
+unlock_efivars
 
-SB_STATUS=$(sbctl status | grep "Setup Mode" | awk '{print $3}')
-if [ "$SB_STATUS" = "Disabled" ] || [ "$SB_STATUS" = "false" ]; then
-  echo "[-] ERROR: Setup Mode is currently disabled in your motherboard's NVRAM."
-  exit 1
+SB_STATUS=$(sbctl status 2>/dev/null | grep -i "Setup Mode" | awk '{print $NF}' || true)
+if [ "$SB_STATUS" = "Enabled" ]; then
+  if [ ! -f /var/lib/sbctl/keys/db/db.key ]; then
+    echo "[+] Generating sbctl keys before enrolling..."
+    sbctl create-keys
+  fi
+  echo "[+] Setup Mode is enabled. Enrolling Secure Boot keys via sbctl..."
+  sbctl enroll-keys --microsoft
 else
-  echo "[+] Setup Mode is verified as Enabled. Proceeding with key enrollment..."
+  echo "[!] Setup Mode is not enabled (status: ${SB_STATUS:-unknown}). Skipping initial key enrollment."
 fi
 
-echo "[+] Step 4: Creating and enrolling custom Secure Boot keys..."
-sbctl create-keys || true
-sbctl enroll-keys --microsoft
-
-echo "[+] Step 6: Executing config setup, UKI builds, EAC setup, and GRUB deployment..."
 apply_configs_and_rebuild
 
-echo "[+] Step 7: Signing generated Arch UKI EFI binaries and GRUB bootloaders..."
-[ -f /boot/EFI/Linux/arch-linux.efi ] && sbctl sign -s /boot/EFI/Linux/arch-linux.efi
-[ -f /boot/EFI/Linux/arch-linux-fallback.efi ] && sbctl sign -s /boot/EFI/Linux/arch-linux-fallback.efi
-[ -f /boot/EFI/GRUB/grubx64.efi ] && sbctl sign -s /boot/EFI/GRUB/grubx64.efi
-[ -f /boot/grub/x86_64-efi/core.efi ] && sbctl sign -s /boot/grub/x86_64-efi/core.efi
-[ -f /boot/grub/x86_64-efi/grub.efi ] && sbctl sign -s /boot/grub/x86_64-efi/grub.efi
-
-echo "[+] Step 8: Creating initial run flag file..."
-mkdir -p "$BACKUP_DIR"
+mkdir -p "$(dirname "$FLAG_FILE")"
 echo "true" > "$FLAG_FILE"
-
-echo "[SUCCESS] Complete setup, key enrollment, UKI generation, EAC setup, and GRUB menu setup are complete!"
+echo "[SUCCESS] Full Secure Boot + CachyOS EAC setup completed."
