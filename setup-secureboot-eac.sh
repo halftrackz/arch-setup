@@ -13,6 +13,7 @@ PACMAN_CONF="/etc/pacman.conf"
 CACHYOS_MIRRORLIST="/etc/pacman.d/cachyos-mirrorlist"
 CACHYOS_KEY="F3B607488DB35A47"
 US_CACHYOS_SERVER='Server = https://us.cachyos.org/repo/$arch/$repo'
+BOOT_WARN_KB=25600
 
 detect_machine_id() {
   local mid=""
@@ -57,8 +58,8 @@ free_up_boot_space() {
   local avail_kb
   avail_kb=$(df --output=avail /boot 2>/dev/null | tail -n1 | tr -d '[:space:]' || echo "0")
 
-  if [ "${avail_kb:-0}" -lt 512000 ]; then
-    echo "[!] Low space on /boot (${avail_kb} KB available). Cleaning fallback and duplicate boot artifacts..."
+  if [ "${avail_kb:-0}" -lt "$BOOT_WARN_KB" ]; then
+    echo "[!] Almost full on /boot (${avail_kb} KB available). Cleaning stale/duplicate boot artifacts..."
     rm -f \
       /boot/initramfs-linux-fallback.img \
       /boot/initramfs-linux-cachyos-eac-fallback.img \
@@ -249,23 +250,27 @@ if [ "$EUID" -ne 0 ]; then
   exit 1
 fi
 
-SCRIPT_VERSION="1.15.0"
+FORCE_REINSTALL=false
+for arg in "$@"; do
+  case "$arg" in
+    --force|-f)
+      FORCE_REINSTALL=true
+      ;;
+    *)
+      echo "[-] Unknown option: $arg"
+      echo "Usage: sudo update-cachyos [--force|-f]"
+      exit 1
+      ;;
+  esac
+done
+
+SCRIPT_VERSION="1.3.0"
 PACMAN_CONF="/etc/pacman.conf"
-CACHYOS_MIRRORLIST="/etc/pacman.d/cachyos-mirrorlist"
 CACHYOS_KEY="F3B607488DB35A47"
-US_CACHYOS_SERVER='Server = https://us.cachyos.org/repo/$arch/$repo'
 STATE_DIR="/etc/hasranbefore"
 FIRST_RUN_FLAG="$STATE_DIR/update-cachyOS.txt"
 VERSION_CONF="$STATE_DIR/version.conf"
 INSTALL_PATH="/usr/local/bin/update-cachyos"
-
-MACHINE_ID=""
-if [ -r /etc/machine-id ]; then
-  MACHINE_ID=$(tr -d '[:space:]' < /etc/machine-id)
-fi
-if [ -z "$MACHINE_ID" ] && command -v systemd-id128 &>/dev/null; then
-  MACHINE_ID=$(systemd-id128 machine-id 2>/dev/null | tr -d '[:space:]' || true)
-fi
 
 EAC_PKGS=(
   linux-cachyos-eac
@@ -288,11 +293,12 @@ ensure_ignore_pkg() {
 
   if [ -z "$current_ignore" ]; then
     sed -i "/^\[options\]/a IgnorePkg = ${ignore_list[*]}" "$PACMAN_CONF"
+    echo "[+] Added IgnorePkg rule for CachyOS EAC packages in $PACMAN_CONF."
     return
   fi
 
   local updated_line="$current_ignore"
-  for pkg in "${EAC_IGNORE_PKGS[@]}"; do
+  for pkg in "${ignore_list[@]}"; do
     if ! grep -qw "$pkg" <<< "$updated_line"; then
       updated_line="${updated_line} ${pkg}"
     fi
@@ -300,22 +306,15 @@ ensure_ignore_pkg() {
 
   if [ "$updated_line" != "$current_ignore" ]; then
     sed -i "s|^${current_ignore}|${updated_line}|" "$PACMAN_CONF"
+    echo "[+] Updated IgnorePkg rule with missing CachyOS EAC packages in $PACMAN_CONF."
   fi
 }
 
-prefer_us_cachyos_mirror() {
-  if [ ! -f "$CACHYOS_MIRRORLIST" ]; then
-    return 0
-  fi
-
-  if [ ! -f "${CACHYOS_MIRRORLIST}.bak" ]; then
-    cp "$CACHYOS_MIRRORLIST" "${CACHYOS_MIRRORLIST}.bak"
-  fi
-
-  sed -i 's|^Server = https://cdn77\.cachyos\.org|#Server = https://cdn77.cachyos.org|' "$CACHYOS_MIRRORLIST"
-  if ! grep -qxF "$US_CACHYOS_SERVER" "$CACHYOS_MIRRORLIST"; then
-    sed -i "1i ${US_CACHYOS_SERVER}" "$CACHYOS_MIRRORLIST"
-  fi
+write_version_conf() {
+  mkdir -p "$STATE_DIR"
+  cat << VEOF > "$VERSION_CONF"
+UPDATE_CACHYOS_VERSION="$SCRIPT_VERSION"
+VEOF
 }
 
 check_self_update() {
@@ -329,23 +328,22 @@ check_self_update() {
     return 0
   fi
 
-  cat << VEOF > "$VERSION_CONF"
-UPDATE_CACHYOS_VERSION="$SCRIPT_VERSION"
-VEOF
-
   local src_script
   src_script="$(readlink -f "${BASH_SOURCE[0]}")"
   if [ "$src_script" != "$INSTALL_PATH" ]; then
-    read -p "[?] Script version is ${SCRIPT_VERSION} (previous: ${recorded_version:-none}). Reinstall/update to ${INSTALL_PATH} for 'sudo update-cachyos'? [y/N]: " reinstall_choice
+    read -p "[?] Script version is ${SCRIPT_VERSION} (installed: ${recorded_version:-none}). Update ${INSTALL_PATH} for 'sudo update-cachyos'? [y/N]: " reinstall_choice
     case "$reinstall_choice" in
       y|Y )
         install -o root -g root -m 0755 "$src_script" "$INSTALL_PATH"
-        echo "[+] Installed/updated to $INSTALL_PATH. Run anytime with: sudo update-cachyos"
+        write_version_conf
+        echo "[+] Updated $INSTALL_PATH to v${SCRIPT_VERSION}."
         ;;
       * )
-        echo "[+] Skipping reinstall to $INSTALL_PATH."
+        echo "[+] Skipping update to $INSTALL_PATH (version.conf left at ${recorded_version:-none})."
         ;;
     esac
+  else
+    write_version_conf
   fi
 }
 
@@ -358,6 +356,7 @@ if [ ! -f "$FIRST_RUN_FLAG" ]; then
     case "$install_choice" in
       y|Y )
         install -o root -g root -m 0755 "$SCRIPT_SOURCE" "$INSTALL_PATH"
+        write_version_conf
         echo "[+] Installed! From now on, run: sudo update-cachyos"
         ;;
       * )
@@ -369,16 +368,8 @@ fi
 
 check_self_update
 ensure_ignore_pkg
-prefer_us_cachyos_mirror
 
 enable_cachyos() {
-  if ! grep -qE '^\s*#*\s*\[cachyos\]\s*$' "$PACMAN_CONF"; then
-    cat << 'EOF' >> "$PACMAN_CONF"
-
-[cachyos]
-Include = /etc/pacman.d/cachyos-mirrorlist
-EOF
-  fi
   sed -i -E 's/^#+\s*\[cachyos\]/[cachyos]/; s/^#+\s*(Include\s*=\s*\/etc\/pacman\.d\/cachyos-mirrorlist)/\1/' "$PACMAN_CONF"
 }
 
@@ -393,31 +384,37 @@ if ! pacman-key --list-keys "$CACHYOS_KEY" &>/dev/null; then
   pacman-key --lsign-key "$CACHYOS_KEY"
 fi
 
-echo "[+] Enabling [cachyos] temporarily to update EAC packages only..."
+if ! grep -q 'cachyos' "$PACMAN_CONF"; then
+  cat << 'EOF' >> "$PACMAN_CONF"
+
+#[cachyos]
+#Include = /etc/pacman.d/cachyos-mirrorlist
+EOF
+fi
+
+echo "[+] Enabling [cachyos] temporarily to check for EAC updates..."
 enable_cachyos
 pacman -Sy
 
-echo "[+] Upgrading EAC packages: ${EAC_PKGS[*]}"
-pacman -S --noconfirm "${EAC_PKGS[@]}"
+if [ "$FORCE_REINSTALL" = true ]; then
+  TARGET_PKGS=("${EAC_PKGS[@]}")
+  echo "[+] --force specified: reinstalling all EAC packages: ${TARGET_PKGS[*]}"
+else
+  mapfile -t TARGET_PKGS < <(pacman -Qu "${EAC_PKGS[@]}" 2>/dev/null | awk '{print $1}')
+  if [ "${#TARGET_PKGS[@]}" -eq 0 ]; then
+    echo "[+] All CachyOS EAC packages are already up to date. Nothing to upgrade."
+    disable_cachyos
+    trap - EXIT
+    echo "[SUCCESS] Checked EAC updates and [cachyos] is commented out again."
+    exit 0
+  fi
+  echo "[+] Upgrading available EAC updates: ${TARGET_PKGS[*]}"
+fi
 
-if [ -f /boot/vmlinuz-linux-cachyos-eac ]; then
-  local_avail=$(df --output=avail /boot 2>/dev/null | tail -n1 | tr -d '[:space:]' || echo "0")
-  if [ "${local_avail:-0}" -lt 512000 ]; then
-    rm -f /boot/initramfs-linux-fallback.img /boot/initramfs-linux-cachyos-eac-fallback.img /boot/EFI/Linux/arch-linux-fallback.efi /boot/EFI/Linux/cachyos-eac-fallback.efi /boot/*.tmp /boot/EFI/Linux/*.tmp 2>/dev/null || true
-    [ -n "$MACHINE_ID" ] && rm -f "/boot/${MACHINE_ID}/initramfs-linux-cachyos-eac-fallback.img" "/boot/${MACHINE_ID}/initramfs-linux-cachyos-eac.img" 2>/dev/null || true
-  fi
-  local_avail_after=$(df --output=avail /boot 2>/dev/null | tail -n1 | tr -d '[:space:]' || echo "0")
-  if [ "${local_avail_after:-0}" -ge 350000 ]; then
-    mkinitcpio -k /boot/vmlinuz-linux-cachyos-eac -g /boot/initramfs-linux-cachyos-eac-fallback.img -S autodetect || true
-  fi
-  if [ -n "$MACHINE_ID" ]; then
-    if [ -f "/boot/${MACHINE_ID}/linux-cachyos-eac" ] && [ ! -d "/boot/${MACHINE_ID}/linux-cachyos-eac" ]; then
-      rm -f "/boot/${MACHINE_ID}/linux-cachyos-eac"
-    fi
-    if [ -d "/boot/${MACHINE_ID}/linux-cachyos-eac" ] && [ -f /boot/initramfs-linux-cachyos-eac.img ]; then
-      cp -f /boot/initramfs-linux-cachyos-eac.img "/boot/${MACHINE_ID}/linux-cachyos-eac/initramfs-linux-cachyos-eac.img" || true
-    fi
-  fi
+pacman -S --noconfirm "${TARGET_PKGS[@]}"
+
+if [[ " ${TARGET_PKGS[*]} " == *" linux-cachyos-eac "* ]] && [ -f /boot/vmlinuz-linux-cachyos-eac ]; then
+  mkinitcpio -k /boot/vmlinuz-linux-cachyos-eac -g /boot/initramfs-linux-cachyos-eac-fallback.img -S autodetect
 fi
 
 if command -v sbctl &>/dev/null; then
@@ -587,13 +584,8 @@ PRESETEOF
 
   free_up_boot_space
   if [ -f /boot/vmlinuz-linux-cachyos-eac ]; then
-    avail_after_uki=$(df --output=avail /boot 2>/dev/null | tail -n1 | tr -d '[:space:]' || echo "0")
-    if [ "${avail_after_uki:-0}" -ge 350000 ]; then
-      echo "[+] Generating fallback initramfs for linux-cachyos-eac recovery entry..."
-      mkinitcpio -k /boot/vmlinuz-linux-cachyos-eac -g /boot/initramfs-linux-cachyos-eac-fallback.img -S autodetect || true
-    else
-      echo "[!] Skipping linux-cachyos-eac fallback initramfs (${avail_after_uki} KB free on /boot) to prevent full partition."
-    fi
+    echo "[+] Generating fallback initramfs for linux-cachyos-eac recovery entry..."
+    mkinitcpio -k /boot/vmlinuz-linux-cachyos-eac -g /boot/initramfs-linux-cachyos-eac-fallback.img -S autodetect || true
   fi
 
   sync_eac_machine_boot_files
@@ -607,11 +599,12 @@ PRESETEOF
     echo "[+] Clearing immutable attributes on efivars right before eac-setup..."
     unlock_efivars
     echo "[+] Running CachyOS eac-setup..."
-    eac-setup || true
+    [ -d /boot/loader ] || bootctl install --esp-path=/boot --no-variables >/dev/null 2>&1 || true
+    eac-setup -y || eac-setup || true
     sync_eac_machine_boot_files
-    GRUB_BOOT_NUM=$(efibootmgr | grep -i "GRUB" | head -n1 | sed -E 's/^Boot([0-9A-Fa-f]{4}).*/\1/')
+    GRUB_BOOT_NUM=$(efibootmgr | grep -i "GRUB" | head -n1 | sed -E 's/^Boot([0-9A-Fa-f]{4}).*/\1/' || true)
     if [ -n "$GRUB_BOOT_NUM" ]; then
-      CURRENT_ORDER=$(efibootmgr | grep "^BootOrder:" | awk '{print $2}' | tr ',' '\n' | grep -v "^${GRUB_BOOT_NUM}$" | paste -sd, -)
+      CURRENT_ORDER=$(efibootmgr | grep "^BootOrder:" | awk '{print $2}' | tr ',' '\n' | grep -v "^${GRUB_BOOT_NUM}$" | paste -sd, - || true)
       if [ -n "$CURRENT_ORDER" ]; then
         efibootmgr -o "${GRUB_BOOT_NUM},${CURRENT_ORDER}" >/dev/null 2>&1 || true
       else
