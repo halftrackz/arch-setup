@@ -27,6 +27,15 @@ STATE_DIR="/etc/hasranbefore"
 FIRST_RUN_FLAG="$STATE_DIR/update-cachyOS.txt"
 VERSION_CONF="$STATE_DIR/version.conf"
 INSTALL_PATH="/usr/local/bin/update-cachyos"
+BOOT_WARN_KB=25600
+
+MACHINE_ID=""
+if [ -r /etc/machine-id ]; then
+  MACHINE_ID=$(tr -d '[:space:]' < /etc/machine-id)
+fi
+if [ -z "$MACHINE_ID" ] && command -v systemd-id128 &>/dev/null; then
+  MACHINE_ID=$(systemd-id128 machine-id 2>/dev/null | tr -d '[:space:]' || true)
+fi
 
 EAC_PKGS=(
   linux-cachyos-eac
@@ -41,6 +50,27 @@ for mod_pkg in linux-cachyos-eac-nvidia-open linux-cachyos-eac-nvidia-580xx linu
     EAC_PKGS+=("$mod_pkg")
   fi
 done
+
+free_up_boot_space() {
+  local avail_kb
+  avail_kb=$(df --output=avail /boot 2>/dev/null | tail -n1 | tr -d '[:space:]' || echo "0")
+
+  if [ "${avail_kb:-0}" -lt "$BOOT_WARN_KB" ]; then
+    echo "[!] Low /boot space (${avail_kb} KB free). Removing fallback/duplicate boot artifacts..."
+    rm -f \
+      /boot/initramfs-linux-fallback.img \
+      /boot/initramfs-linux-cachyos-eac-fallback.img \
+      /boot/EFI/Linux/arch-linux-fallback.efi \
+      /boot/EFI/Linux/cachyos-eac-fallback.efi \
+      /boot/EFI/cachyos-eac/systemd-bootx64.efi.new \
+      /boot/*.tmp /boot/EFI/Linux/*.tmp \
+      2>/dev/null || true
+
+    if [ -n "$MACHINE_ID" ] && [ -d "/boot/${MACHINE_ID}/linux-cachyos-eac" ]; then
+      rm -f "/boot/${MACHINE_ID}/linux-cachyos-eac/initramfs-linux-cachyos-eac.img" 2>/dev/null || true
+    fi
+  fi
+}
 
 ensure_ignore_pkg() {
   local ignore_list=("${EAC_PKGS[@]}" cachyos-keyring cachyos-mirrorlist)
@@ -167,9 +197,11 @@ else
   echo "[+] Upgrading available EAC updates: ${TARGET_PKGS[*]}"
 fi
 
+free_up_boot_space
 pacman -S --noconfirm "${TARGET_PKGS[@]}"
 
 if [[ " ${TARGET_PKGS[*]} " == *" linux-cachyos-eac "* ]] && [ -f /boot/vmlinuz-linux-cachyos-eac ]; then
+  free_up_boot_space
   mkinitcpio -k /boot/vmlinuz-linux-cachyos-eac -g /boot/initramfs-linux-cachyos-eac-fallback.img -S autodetect
 fi
 
