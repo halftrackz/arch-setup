@@ -20,7 +20,7 @@ for arg in "$@"; do
   esac
 done
 
-SCRIPT_VERSION="1.3.0"
+SCRIPT_VERSION="1.3.1"
 PACMAN_CONF="/etc/pacman.conf"
 CACHYOS_KEY="F3B607488DB35A47"
 STATE_DIR="/etc/hasranbefore"
