@@ -24,7 +24,7 @@ for arg in "$@"; do
   esac
 done
 
-SCRIPT_VERSION="1.3.2"
+SCRIPT_VERSION="1.3.3"
 PACMAN_CONF="/etc/pacman.conf"
 CACHYOS_KEY="F3B607488DB35A47"
 STATE_DIR="/etc/hasranbefore"
@@ -182,24 +182,39 @@ if ! grep -q 'cachyos' "$PACMAN_CONF"; then
 EOF
 fi
 
-echo "[+] Enabling [cachyos] temporarily..."
-enable_cachyos
-
 if [ "$SYNC_SYSTEMD" = true ]; then
   free_up_boot_space
-  echo "[+] -systemd specified: syncing cachyos/systemd-boot-cachyos-signed and core/systemd..."
-  pacman -Syy --noconfirm cachyos/systemd-boot-cachyos-signed core/systemd
+  if pacman -Qi systemd-boot-cachyos-signed &>/dev/null; then
+    echo "[+] -systemd specified: removing systemd-boot-cachyos-signed..."
+    pacman -R --noconfirm systemd-boot-cachyos-signed || pacman -Rdd --noconfirm systemd-boot-cachyos-signed
+  fi
+
+  echo "[+] Disabling [cachyos] before running full system update..."
+  disable_cachyos
+
+  echo "[+] Running pacman -Syu --noconfirm..."
+  pacman -Syu --noconfirm
+
+  free_up_boot_space
+  echo "[+] Re-enabling [cachyos] to reinstall systemd-boot-cachyos-signed..."
+  enable_cachyos
+  pacman -Sy
+  pacman -S --noconfirm systemd-boot-cachyos-signed
+
   if command -v sbctl &>/dev/null; then
     sbctl remove-file /boot/EFI/cachyos-eac/systemd-bootx64.efi 2>/dev/null || true
     sbctl remove-file /boot/EFI/systemd/systemd-bootx64.efi 2>/dev/null || true
   fi
+
   echo "[+] Disabling [cachyos] in $PACMAN_CONF..."
   disable_cachyos
   trap - EXIT
-  echo "[SUCCESS] Synced systemd-boot-cachyos-signed and core/systemd; [cachyos] is commented out again."
+  echo "[SUCCESS] Updated system and reinstalled systemd-boot-cachyos-signed; [cachyos] is commented out again."
   exit 0
 fi
 
+echo "[+] Enabling [cachyos] temporarily to check for EAC updates..."
+enable_cachyos
 pacman -Sy
 
 if [ "$FORCE_REINSTALL" = true ]; then
