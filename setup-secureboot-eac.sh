@@ -270,7 +270,7 @@ for arg in "$@"; do
   esac
 done
 
-SCRIPT_VERSION="1.3.0"
+SCRIPT_VERSION="1.3.4"
 PACMAN_CONF="/etc/pacman.conf"
 CACHYOS_KEY="F3B607488DB35A47"
 STATE_DIR="/etc/hasranbefore"
@@ -428,39 +428,79 @@ if ! grep -q 'cachyos' "$PACMAN_CONF"; then
 EOF
 fi
 
-echo "[+] Enabling [cachyos] temporarily..."
-enable_cachyos
-
 if [ "$SYNC_SYSTEMD" = true ]; then
   free_up_boot_space
-  echo "[+] -systemd specified: syncing cachyos/systemd-boot-cachyos-signed and core/systemd..."
-  pacman -Syy --noconfirm cachyos/systemd-boot-cachyos-signed core/systemd
+  if pacman -Qi systemd-boot-cachyos-signed &>/dev/null; then
+    echo "[+] -systemd specified: removing systemd-boot-cachyos-signed..."
+    pacman -R --noconfirm systemd-boot-cachyos-signed || pacman -Rdd --noconfirm systemd-boot-cachyos-signed
+  fi
+
+  echo "[+] Disabling [cachyos] before running full system update..."
+  disable_cachyos
+
+  echo "[+] Running pacman -Syu --noconfirm..."
+  pacman -Syu --noconfirm
+
+  free_up_boot_space
+  echo "[+] Re-enabling [cachyos] to reinstall systemd-boot-cachyos-signed..."
+  enable_cachyos
+  pacman -Sy
+  pacman -S --noconfirm systemd-boot-cachyos-signed
+
   if command -v sbctl &>/dev/null; then
     sbctl remove-file /boot/EFI/cachyos-eac/systemd-bootx64.efi 2>/dev/null || true
     sbctl remove-file /boot/EFI/systemd/systemd-bootx64.efi 2>/dev/null || true
   fi
+
   echo "[+] Disabling [cachyos] in $PACMAN_CONF..."
   disable_cachyos
   trap - EXIT
-  echo "[SUCCESS] Synced systemd-boot-cachyos-signed and core/systemd; [cachyos] is commented out again."
+  echo "[SUCCESS] Updated system and reinstalled systemd-boot-cachyos-signed; [cachyos] is commented out again."
   exit 0
 fi
 
+echo "[+] Enabling [cachyos] temporarily to check for EAC and [cachyos] package updates..."
+enable_cachyos
 pacman -Sy
 
+is_in_eac_pkgs() {
+  local needle="$1"
+  for item in "${EAC_PKGS[@]}"; do
+    if [ "$item" = "$needle" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+EXTRA_CACHY_UPDATES=()
+mapfile -t PENDING_ALL < <(pacman -Qu 2>/dev/null | awk '{print $1}' || true)
+for pkg in "${PENDING_ALL[@]}"; do
+  [ -z "$pkg" ] && continue
+  if is_in_eac_pkgs "$pkg"; then
+    continue
+  fi
+  repo=$(pacman -Si "$pkg" 2>/dev/null | awk -F': ' '/^Repository/{print $2; exit}' | tr -d '[:space:]' || true)
+  if [ "$repo" = "cachyos" ]; then
+    EXTRA_CACHY_UPDATES+=("$pkg")
+  fi
+done
+
 if [ "$FORCE_REINSTALL" = true ]; then
-  TARGET_PKGS=("${EAC_PKGS[@]}")
-  echo "[+] --force specified: reinstalling all EAC packages: ${TARGET_PKGS[*]}"
+  TARGET_PKGS=("${EAC_PKGS[@]}" "${EXTRA_CACHY_UPDATES[@]}")
+  echo "[+] --force specified: reinstalling EAC packages (+ any pending [cachyos] updates): ${TARGET_PKGS[*]}"
 else
-  mapfile -t TARGET_PKGS < <(pacman -Qu "${EAC_PKGS[@]}" 2>/dev/null | awk '{print $1}')
+  mapfile -t TARGET_PKGS < <(pacman -Qu "${EAC_PKGS[@]}" 2>/dev/null | awk '{print $1}' || true)
+  TARGET_PKGS+=("${EXTRA_CACHY_UPDATES[@]}")
+
   if [ "${#TARGET_PKGS[@]}" -eq 0 ]; then
-    echo "[+] All CachyOS EAC packages are already up to date. Nothing to upgrade."
+    echo "[+] All CachyOS EAC and [cachyos] packages are already up to date. Nothing to upgrade."
     disable_cachyos
     trap - EXIT
-    echo "[SUCCESS] Checked EAC updates and [cachyos] is commented out again."
+    echo "[SUCCESS] Checked updates and [cachyos] is commented out again."
     exit 0
   fi
-  echo "[+] Upgrading available EAC updates: ${TARGET_PKGS[*]}"
+  echo "[+] Upgrading available updates from [cachyos]: ${TARGET_PKGS[*]}"
 fi
 
 free_up_boot_space
@@ -481,10 +521,14 @@ echo "[+] Disabling [cachyos] in $PACMAN_CONF..."
 disable_cachyos
 trap - EXIT
 
-echo "[SUCCESS] EAC packages updated and [cachyos] is commented out again."
+echo "[SUCCESS] EAC and [cachyos] packages updated, and [cachyos] is commented out again."
 HELPEREOF
   chown root:root /usr/local/bin/update-cachyos
   chmod 0755 /usr/local/bin/update-cachyos
+  mkdir -p /etc/hasranbefore
+  cat << 'VEOF' > /etc/hasranbefore/version.conf
+UPDATE_CACHYOS_VERSION="1.3.4"
+VEOF
 }
 
 echo "[+] Detected machine ID: $MACHINE_ID (EAC boot dir: $EAC_BOOT_DIR)"
