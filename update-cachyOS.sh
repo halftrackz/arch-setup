@@ -24,7 +24,7 @@ for arg in "$@"; do
   esac
 done
 
-SCRIPT_VERSION="1.3.3"
+SCRIPT_VERSION="1.3.4"
 PACMAN_CONF="/etc/pacman.conf"
 CACHYOS_KEY="F3B607488DB35A47"
 STATE_DIR="/etc/hasranbefore"
@@ -213,23 +213,48 @@ if [ "$SYNC_SYSTEMD" = true ]; then
   exit 0
 fi
 
-echo "[+] Enabling [cachyos] temporarily to check for EAC updates..."
+echo "[+] Enabling [cachyos] temporarily to check for EAC and [cachyos] package updates..."
 enable_cachyos
 pacman -Sy
 
+is_in_eac_pkgs() {
+  local needle="$1"
+  for item in "${EAC_PKGS[@]}"; do
+    if [ "$item" = "$needle" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+EXTRA_CACHY_UPDATES=()
+mapfile -t PENDING_ALL < <(pacman -Qu 2>/dev/null | awk '{print $1}' || true)
+for pkg in "${PENDING_ALL[@]}"; do
+  [ -z "$pkg" ] && continue
+  if is_in_eac_pkgs "$pkg"; then
+    continue
+  fi
+  repo=$(pacman -Si "$pkg" 2>/dev/null | awk -F': ' '/^Repository/{print $2; exit}' | tr -d '[:space:]' || true)
+  if [ "$repo" = "cachyos" ]; then
+    EXTRA_CACHY_UPDATES+=("$pkg")
+  fi
+done
+
 if [ "$FORCE_REINSTALL" = true ]; then
-  TARGET_PKGS=("${EAC_PKGS[@]}")
-  echo "[+] --force specified: reinstalling all EAC packages: ${TARGET_PKGS[*]}"
+  TARGET_PKGS=("${EAC_PKGS[@]}" "${EXTRA_CACHY_UPDATES[@]}")
+  echo "[+] --force specified: reinstalling EAC packages (+ any pending [cachyos] updates): ${TARGET_PKGS[*]}"
 else
-  mapfile -t TARGET_PKGS < <(pacman -Qu "${EAC_PKGS[@]}" 2>/dev/null | awk '{print $1}')
+  mapfile -t TARGET_PKGS < <(pacman -Qu "${EAC_PKGS[@]}" 2>/dev/null | awk '{print $1}' || true)
+  TARGET_PKGS+=("${EXTRA_CACHY_UPDATES[@]}")
+
   if [ "${#TARGET_PKGS[@]}" -eq 0 ]; then
-    echo "[+] All CachyOS EAC packages are already up to date. Nothing to upgrade."
+    echo "[+] All CachyOS EAC and [cachyos] packages are already up to date. Nothing to upgrade."
     disable_cachyos
     trap - EXIT
-    echo "[SUCCESS] Checked EAC updates and [cachyos] is commented out again."
+    echo "[SUCCESS] Checked updates and [cachyos] is commented out again."
     exit 0
   fi
-  echo "[+] Upgrading available EAC updates: ${TARGET_PKGS[*]}"
+  echo "[+] Upgrading available updates from [cachyos]: ${TARGET_PKGS[*]}"
 fi
 
 free_up_boot_space
@@ -250,4 +275,4 @@ echo "[+] Disabling [cachyos] in $PACMAN_CONF..."
 disable_cachyos
 trap - EXIT
 
-echo "[SUCCESS] EAC packages updated and [cachyos] is commented out again."
+echo "[SUCCESS] EAC and [cachyos] packages updated, and [cachyos] is commented out again."
